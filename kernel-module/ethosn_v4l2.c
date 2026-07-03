@@ -159,29 +159,28 @@ static int ethosn_v4l2_schedule(struct ethosn_v4l2 *ev,
 	req.num_outputs = run->num_outputs;
 
 	/*
-	 * Userspace (KmodNetwork) now sends real ethosn_buffer fds in
-	 * run->in_fd[]/out_fd[] (obtained via the dma-buf bridge). The native
-	 * ethosn_inference_req wants `const int __user *` arrays that
-	 * read_buffer_fds() copies from user. run->in_fd[] currently lives in
-	 * the control payload (kernel memory after the control copy-in).
+	 * run->in_fd[]/out_fd[] are ethosn_buffer fds that userspace obtained
+	 * via the dma-buf bridge (EXPBUF->IMPORT on SMMU, or CREATE_BUFFER on
+	 * carveout). They live in kernel memory (the copied-in control
+	 * payload), so we pass them straight through: ethosn_v4l2_schedule_from_req
+	 * calls inference_register with from_kernel=true, and read_buffer_fds
+	 * reads the fds without copy_from_user. This covers both SMMU and
+	 * carveout, since the SMMU/carveout distinction was already handled
+	 * userspace-side when the ethosn_buffer fds were created.
 	 *
-	 * ETHOSN_TODO (the one genuinely-open point): make read_buffer_fds able
-	 * to take a kernel array, OR have KmodNetwork pass userspace pointers to
-	 * its own fd arrays through the RUN payload. Once decided, set
-	 * req.input_fds/output_fds accordingly and drop the -EOPNOTSUPP.
+	 * The __s32 arrays are ABI-compatible with the int arrays that
+	 * read_buffer_fds indexes.
 	 */
-	req.input_fds  = NULL; /* ETHOSN_TODO: point at fd array (see above) */
-	req.output_fds = NULL;
-
-	if (!req.input_fds || !req.output_fds)
-		return -EOPNOTSUPP;
+	req.input_fds  = (const int __user *)run->in_fd;
+	req.output_fds = (const int __user *)run->out_fd;
 
 	inf_fd = ethosn_v4l2_schedule_from_req(ev->network, &req);
 	if (inf_fd < 0)
 		return inf_fd;
 
 	/* ETHOSN_TODO: record inf_fd -> run->out_cap_index[] so
-	 * ethosn_v4l2_inference_done() completes exactly these capture buffers.
+	 * ethosn_v4l2_inference_done() completes exactly these capture buffers
+	 * (needed only for multiple concurrent inferences).
 	 */
 	return 0;
 }

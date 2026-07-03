@@ -167,3 +167,28 @@ and the completion hook (`ethosn_alsa_inference_done`, called from
      bring-up; it must copy the result tensor from the completed output
      ethosn_buffer into the capture ring.
 - Requires kernel `CONFIG_SND` / `CONFIG_SND_PCM`.
+
+## RESOLVED: the shared fd-array bottleneck (V4L2 + ALSA, SMMU + carveout)
+
+The single open point that blocked both front-ends is now fixed in the kernel:
+
+- `read_buffer_fds()`, `inference_create()`, and `ethosn_inference_register()`
+  gained a `from_kernel` flag. When true, fds are read directly from a kernel
+  array instead of via `copy_from_user`. The native ioctl path passes `false`
+  (unchanged behaviour); the V4L2/ALSA RUN path passes `true`.
+- `ethosn_v4l2_schedule()` now passes the RUN payload's `in_fd[]`/`out_fd[]`
+  (kernel memory) straight through and actually schedules the inference
+  (no more -EOPNOTSUPP).
+
+SMMU vs carveout is handled **userspace-side** when the ethosn_buffer fds are
+created (KmodBuffer: EXPBUF->IMPORT on SMMU, CREATE_BUFFER on carveout), so the
+kernel just receives ethosn_buffer fds and works for both. This means both
+front-ends and both memory configurations are covered by this one change.
+
+Still open (smaller):
+- Per-inference -> capture-buffer association for multiple concurrent
+  inferences (currently completes the queued capture heads).
+- ALSA `ethosn_alsa_schedule_period()` still needs its userspace ALSA backend
+  (driver_library) to create ethosn_buffer fds from the mel PCM ring and pass
+  them via the RUN control, mirroring KmodBuffer. Until that ALSA backend
+  exists, the ALSA path's per-period scheduling is not wired end to end.

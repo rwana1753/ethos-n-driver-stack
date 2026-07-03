@@ -215,12 +215,14 @@ static void free_inference(struct ethosn_inference *inference)
 static struct ethosn_buffer **read_buffer_fds(struct ethosn_network *network,
 					      u32 n,
 					      const int __user *fds,
-					      struct ethosn_buffer_info *infos)
+					      struct ethosn_buffer_info *infos,
+					      bool from_kernel)
 {
 	struct ethosn_buffer **bufs;
 	int error;
 	u32 i;
 	struct device *dev = net_to_dev(network);
+	const int *kfds = (const int *)fds; /* used when from_kernel */
 
 	bufs = devm_kcalloc(dev, n, sizeof(*bufs), GFP_KERNEL);
 	if (!bufs)
@@ -231,7 +233,12 @@ static struct ethosn_buffer **read_buffer_fds(struct ethosn_network *network,
 		struct ethosn_buffer *buf;
 		int fd;
 
-		if (copy_from_user(&fd, fds + i, sizeof(fd))) {
+		if (from_kernel) {
+			/* fds points at a kernel array (e.g. the V4L2/ALSA RUN
+			 * control payload). No copy_from_user.
+			 */
+			fd = kfds[i];
+		} else if (copy_from_user(&fd, fds + i, sizeof(fd))) {
 			error = -EFAULT;
 			goto err_free_bufs;
 		}
@@ -538,7 +545,8 @@ void ethosn_schedule_queued_inference(struct ethosn_core *core)
  */
 static
 struct ethosn_inference *inference_create(struct ethosn_network *network,
-					  struct ethosn_inference_req *ifr_req)
+					  struct ethosn_inference_req *ifr_req,
+					  bool from_kernel)
 {
 	struct ethosn_inference *inference;
 	int ret;
@@ -566,7 +574,8 @@ struct ethosn_inference *inference_create(struct ethosn_network *network,
 	inference->inputs = read_buffer_fds(network,
 					    ifr_req->num_inputs,
 					    ifr_req->input_fds,
-					    network->inputs);
+					    network->inputs,
+					    from_kernel);
 	if (IS_ERR(inference->inputs)) {
 		ret = PTR_ERR(inference->inputs);
 		goto err_free_inference;
@@ -575,7 +584,8 @@ struct ethosn_inference *inference_create(struct ethosn_network *network,
 	inference->outputs = read_buffer_fds(network,
 					     ifr_req->num_outputs,
 					     ifr_req->output_fds,
-					     network->outputs);
+					     network->outputs,
+					     from_kernel);
 	if (IS_ERR(inference->outputs)) {
 		ret = PTR_ERR(inference->outputs);
 		goto err_free_inference;
@@ -725,7 +735,8 @@ static long inference_ioctl(struct file *filep,
  * Return: File descriptor on success, else error code.
  */
 static int ethosn_inference_register(struct ethosn_network *network,
-				     struct ethosn_inference_req *req){
+				     struct ethosn_inference_req *req,
+				     bool from_kernel){
 	static const struct file_operations inference_fops = {
 		.owner          = THIS_MODULE,
 		.release        = &inference_release,
@@ -744,7 +755,7 @@ static int ethosn_inference_register(struct ethosn_network *network,
 	int ret_fd, ret;
 	struct device *dev = net_to_dev(network);
 
-	inference = inference_create(network, req);
+	inference = inference_create(network, req, from_kernel);
 	if (IS_ERR(inference))
 		return PTR_ERR(inference);
 
@@ -867,7 +878,8 @@ err_free_inference:
 int ethosn_v4l2_schedule_from_req(struct ethosn_network *network,
 				  struct ethosn_inference_req *req)
 {
-	return ethosn_inference_register(network, req);
+	/* fds in req are kernel-side (from the RUN control payload). */
+	return ethosn_inference_register(network, req, true);
 }
 EXPORT_SYMBOL(ethosn_v4l2_schedule_from_req);
 
@@ -903,7 +915,7 @@ static long network_ioctl(struct file *filep,
 			break;
 		}
 
-		ret = ethosn_inference_register(network, &infer_req);
+		ret = ethosn_inference_register(network, &infer_req, false);
 
 		dev_dbg(dev, "SCHEDULE_INFERENCE: time %llu",
 			time);
