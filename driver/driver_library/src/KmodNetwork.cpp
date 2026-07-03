@@ -271,14 +271,10 @@ Inference* KmodNetworkImpl::ScheduleInference(Buffer* const inputBuffers[],
 {
     DumpCmmBasedOnEnvVar(inputBuffers, numInputBuffers);
 
-    // V4L2 port: instead of ETHOSN_IOCTL_SCHEDULE_INFERENCE with input_fds[]/
-    // output_fds[], we pass vb2 buffer indices (how the variable inputs/outputs
-    // are multiplexed within each queue) through the RUN control, then start
-    // streaming to trigger the inference. Completion is observed via DQBUF on
-    // the capture queues (see the Inference object).
-    //
-    // NOTE (fd-contract change): GetBufferHandle() now returns the vb2 index,
-    // not an fd. See KmodBuffer.hpp.
+    // V4L2 A-2: pass the ethosn_buffer fds (obtained via the dma-buf bridge in
+    // KmodBuffer) through the RUN control; the kernel forwards them to the
+    // native inference path unchanged. Also pass the output vb2 indices so the
+    // kernel can complete the right capture buffers on DQBUF.
     if (numInputBuffers > ETHOSN_V4L2_MAX_IO || numOutputBuffers > ETHOSN_V4L2_MAX_IO)
     {
         throw std::runtime_error("Too many inference buffers for V4L2 RUN");
@@ -291,19 +287,13 @@ Inference* KmodNetworkImpl::ScheduleInference(Buffer* const inputBuffers[],
 
     for (size_t i = 0; i < numInputBuffers; ++i)
     {
-        run.in_index[i] = static_cast<__u32>(inputBuffers[i]->GetBufferHandle());
+        run.in_fd[i] = inputBuffers[i]->GetBufferHandle();       // ethosn_buffer fd
     }
     for (size_t i = 0; i < numOutputBuffers; ++i)
     {
-        run.out_index[i] = static_cast<__u32>(outputBuffers[i]->GetBufferHandle());
+        run.out_fd[i]        = outputBuffers[i]->GetBufferHandle();
+        run.out_cap_index[i] = outputBuffers[i]->GetVb2Index();
     }
-
-    // Queue the output-image buffer(s) then start streaming to run.
-    // ETHOSN_TODO: for multi-output models, QBUF each output buffer on its
-    // queue (VIDEO_CAPTURE for slot 0, META_CAPTURE for the rest) and QBUF
-    // each input on META_OUTPUT before STREAMON. This requires the caller to
-    // expose per-buffer queue/index, which KmodBuffer now provides via
-    // GetQueueType()/GetBufferHandle().
 
     struct v4l2_ext_control ctrl;
     struct v4l2_ext_controls ctrls;
@@ -329,11 +319,9 @@ Inference* KmodNetworkImpl::ScheduleInference(Buffer* const inputBuffers[],
         throw std::runtime_error(std::string("Failed to start streaming (V4L2): ") + strerror(errno));
     }
 
-    // The inference is observed for completion via the same video device fd
-    // (poll/DQBUF). The Inference object wraps that fd.
-    // ETHOSN_TODO: Inference completion currently used a dedicated inference
-    // fd + read(status). Under V4L2 the completion is a DQBUF on the capture
-    // queue; adapt Inference/GetFileDescriptor accordingly.
+    // Completion is observed via DQBUF on the capture queue.
+    // ETHOSN_TODO: adapt Inference/GetFileDescriptor to DQBUF-based completion
+    // and QBUF the input/output buffers before STREAMON.
     return new Inference(m_NetworkFd);
 }
 

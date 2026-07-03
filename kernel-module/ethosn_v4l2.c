@@ -157,25 +157,31 @@ static int ethosn_v4l2_schedule(struct ethosn_v4l2 *ev,
 	memset(&req, 0, sizeof(req));
 	req.num_inputs  = run->num_inputs;
 	req.num_outputs = run->num_outputs;
-	/* ETHOSN_TODO: point input_fds/output_fds at userspace fd arrays, or
-	 * switch ethosn_v4l2_schedule_from_req to a kernel-fd variant. See the
-	 * comment above.
+
+	/*
+	 * Userspace (KmodNetwork) now sends real ethosn_buffer fds in
+	 * run->in_fd[]/out_fd[] (obtained via the dma-buf bridge). The native
+	 * ethosn_inference_req wants `const int __user *` arrays that
+	 * read_buffer_fds() copies from user. run->in_fd[] currently lives in
+	 * the control payload (kernel memory after the control copy-in).
+	 *
+	 * ETHOSN_TODO (the one genuinely-open point): make read_buffer_fds able
+	 * to take a kernel array, OR have KmodNetwork pass userspace pointers to
+	 * its own fd arrays through the RUN payload. Once decided, set
+	 * req.input_fds/output_fds accordingly and drop the -EOPNOTSUPP.
 	 */
-	req.input_fds  = NULL;
+	req.input_fds  = NULL; /* ETHOSN_TODO: point at fd array (see above) */
 	req.output_fds = NULL;
 
-	if (req.input_fds == NULL || req.output_fds == NULL)
-		return -EOPNOTSUPP; /* ETHOSN_TODO: fd-array plumbing */
+	if (!req.input_fds || !req.output_fds)
+		return -EOPNOTSUPP;
 
 	inf_fd = ethosn_v4l2_schedule_from_req(ev->network, &req);
 	if (inf_fd < 0)
 		return inf_fd;
 
-	/* The returned inference fd's underlying inference will be reported to
-	 * ethosn_v4l2_inference_done() on completion; the queued capture
-	 * buffers (recorded in cap_bufs/meta_bufs at buf_queue time) are
-	 * completed there. For strict per-run association, record inf_fd ->
-	 * capture buffers here (ETHOSN_TODO: multi-inflight association).
+	/* ETHOSN_TODO: record inf_fd -> run->out_cap_index[] so
+	 * ethosn_v4l2_inference_done() completes exactly these capture buffers.
 	 */
 	return 0;
 }

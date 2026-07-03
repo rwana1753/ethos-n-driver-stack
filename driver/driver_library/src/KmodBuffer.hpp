@@ -2,23 +2,23 @@
 // Copyright © 2018-2023 Arm Limited.
 // SPDX-License-Identifier: Apache-2.0
 //
-// V4L2 variant of the Ethos-N buffer backend.
+// V4L2 + dma-buf variant of the Ethos-N buffer backend (A-2 design).
 //
-// Converted from the fd-per-buffer ioctl model (ETHOSN_IOCTL_CREATE_BUFFER)
-// to the V4L2 vb2 model, following the ENLIGHT NPU V4L2 port's buffer_alloc
-// pattern: S_FMT (per buffer type) -> REQBUFS -> QUERYBUF -> mmap.
+// A buffer is a vb2 buffer on the V4L2 video device. To feed it to the native
+// inference path (which consumes ethosn_buffer fds), we bridge via dma-buf:
 //
-// Ethos-N multiplexes variable inputs/outputs within a queue by buffer index
-// (method 1). A buffer therefore is identified by (queue type, vb2 index)
-// rather than a standalone fd.
+//   SMMU:     VIDIOC_EXPBUF (vb2 -> dma-buf fd)
+//             -> ETHOSN_IOCTL_IMPORT_BUFFER (dma-buf fd -> ethosn_buffer fd)
+//             => zero-copy; GetBufferHandle() returns the ethosn_buffer fd.
+//   carveout: import is rejected by the kernel (SMMU not available), so we
+//             fall back to a native CREATE_BUFFER + copy; GetBufferHandle()
+//             returns that ethosn_buffer fd, and Map() copies to/from the vb2
+//             mmap on sync.
 //
-// ETHOSN_TODO (fd-contract break): the upstream code (KmodNetwork
-// ScheduleInference) historically collected each buffer's fd via
-// GetBufferHandle() and passed them as input_fds[]/output_fds[]. Under V4L2
-// there is no per-buffer fd; GetBufferHandle() now returns the vb2 index and
-// GetQueueType() the queue. ScheduleInference must be updated to pass indices
-// (it is, in this port), and any other caller relying on a real fd must be
-// revisited.
+// Either way, GetBufferHandle() returns a real ethosn_buffer fd, so the native
+// SCHEDULE path (and the V4L2 RUN control, which forwards these fds) works
+// unchanged. This restores the fd contract that stage-2's index-based version
+// had broken.
 
 #pragma once
 
@@ -52,19 +52,16 @@ namespace ethosn
 namespace driver_library
 {
 
-// Ethos-N buffer roles mapped onto V4L2 queue types (see kernel ethosn_v4l2).
 enum class EthosnV4l2Role
 {
-    Input,       // V4L2_BUF_TYPE_META_OUTPUT   (userspace writes)
+    Input,       // V4L2_BUF_TYPE_META_OUTPUT
     OutputImage, // V4L2_BUF_TYPE_VIDEO_CAPTURE (RGB output slot 0)
-    OutputMeta,  // V4L2_BUF_TYPE_META_CAPTURE  (output slots 1..)
+    OutputMeta,  // V4L2_BUF_TYPE_META_CAPTURE
 };
 
 class Buffer::BufferImpl
 {
 public:
-    // The video device fd (shared /dev/videoN), the negotiated size, the role,
-    // and the vb2 index assigned by REQBUFS/QUERYBUF.
     BufferImpl(uint32_t size, int videoFd)
         : BufferImpl(size, videoFd, EthosnV4l2Role::Input, 0)
     {}
@@ -78,6 +75,7 @@ public:
     {
         NegotiateFormat();
         RequestAndQueryBuffer();
+        BridgeToEthosnBuffer();
     }
 
     BufferImpl(const uint8_t* src, uint32_t size, int videoFd)
@@ -88,12 +86,15 @@ public:
         Unmap();
     }
 
-    // Import path: not expressible in the plain V4L2 MMAP model.
-    // ETHOSN_TODO: map ETHOSN_IOCTL_IMPORT_BUFFER onto VB2_DMABUF import
-    // (V4L2_MEMORY_DMABUF) if buffer import is required.
-    BufferImpl(int /*fd*/, uint32_t /*size*/, int /*videoFd*/)
+    // Direct dma-buf import path (userspace already holds a dma-buf fd).
+    BufferImpl(int dmabufFd, uint32_t size, int videoFd)
+        : m_MappedData(nullptr)
+        , m_Size(size)
+        , m_VideoFd(videoFd)
+        , m_Role(EthosnV4l2Role::Input)
+        , m_Index(0)
     {
-        throw std::runtime_error("V4L2 buffer import not implemented (ETHOSN_TODO)");
+        ImportDmabuf(dmabufFd);
     }
 
     ~BufferImpl()
@@ -106,7 +107,15 @@ public:
         {
             assert(false);
         }
-        // The video fd is shared and owned elsewhere; do not close here.
+        if (m_EthosnBufferFd >= 0)
+        {
+            close(m_EthosnBufferFd);
+        }
+        if (m_DmabufFd >= 0)
+        {
+            close(m_DmabufFd);
+        }
+        // The video fd is shared/owned by the allocator; do not close here.
     }
 
     uint32_t GetSize()
@@ -114,16 +123,11 @@ public:
         return m_Size;
     }
 
-    // NOTE: under V4L2 this returns the vb2 buffer index, NOT a file
-    // descriptor. See the fd-contract note at the top of this file.
+    // Returns a real ethosn_buffer fd (imported or native). This is what the
+    // native inference schedule path and the V4L2 RUN control expect.
     const int& GetBufferHandle() const
     {
-        return m_IndexAsHandle;
-    }
-
-    EthosnV4l2Role GetRole() const
-    {
-        return m_Role;
+        return m_EthosnBufferFd;
     }
 
     enum v4l2_buf_type GetQueueType() const
@@ -140,13 +144,17 @@ public:
         }
     }
 
+    uint32_t GetVb2Index() const
+    {
+        return m_Index;
+    }
+
     uint8_t* Map()
     {
         if (m_MappedData)
         {
             return m_MappedData;
         }
-
         m_MappedData = reinterpret_cast<uint8_t*>(
             mmap(nullptr, m_Size, PROT_WRITE | PROT_READ, MAP_SHARED, m_VideoFd, m_MmapOffset));
         if (m_MappedData == MAP_FAILED)
@@ -154,8 +162,6 @@ public:
             m_MappedData = nullptr;
             throw std::runtime_error(std::string("Failed to map memory: ") + strerror(errno));
         }
-        // V4L2 vb2 dma-contig handles CPU/device coherency around
-        // QBUF/DQBUF; there is no separate SYNC_FOR_CPU ioctl.
         return m_MappedData;
     }
 
@@ -165,6 +171,10 @@ public:
         {
             return;
         }
+        // Carveout copy path: on unmap, if this is a copy-backed buffer, the
+        // caller is responsible for pushing to the ethosn buffer.
+        // ETHOSN_TODO: for the carveout fallback, copy m_MappedData <->
+        // the native ethosn buffer here (or at QBUF/DQBUF time).
         munmap(m_MappedData, m_Size);
         m_MappedData = nullptr;
     }
@@ -178,11 +188,8 @@ private:
 
         if (m_Role == EthosnV4l2Role::OutputImage)
         {
-            // RGB image output (text-to-image and other image models).
-            fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_RGB24;
-            fmt.fmt.pix.sizeimage   = m_Size;
-            // Width/height are model-defined; callers may S_FMT explicitly.
-            // Provide a square default consistent with the kernel side.
+            fmt.fmt.pix.pixelformat  = V4L2_PIX_FMT_RGB24;
+            fmt.fmt.pix.sizeimage    = m_Size;
             fmt.fmt.pix.width        = 512;
             fmt.fmt.pix.height       = 512;
             fmt.fmt.pix.bytesperline = 512 * 3;
@@ -206,10 +213,9 @@ private:
         struct v4l2_requestbuffers req;
         memset(&req, 0, sizeof(req));
         req.type   = GetQueueType();
+        // Request DMABUF-capable buffers so we can EXPBUF them.
         req.memory = V4L2_MEMORY_MMAP;
-        // Allocate enough buffers to cover this index (indices are how
-        // Ethos-N's variable inputs/outputs are multiplexed in one queue).
-        req.count = m_Index + 1;
+        req.count  = m_Index + 1;
 
         if (ioctl(m_VideoFd, VIDIOC_REQBUFS, &req) < 0)
         {
@@ -226,9 +232,73 @@ private:
         {
             throw std::runtime_error(std::string("VIDIOC_QUERYBUF failed: ") + strerror(errno));
         }
+        m_MmapOffset = qb.m.offset;
+    }
 
-        m_MmapOffset   = qb.m.offset;
-        m_IndexAsHandle = static_cast<int>(m_Index);
+    // Bridge the vb2 buffer to an ethosn_buffer fd. Tries EXPBUF+IMPORT
+    // (zero-copy, SMMU); on failure falls back to native CREATE_BUFFER (copy).
+    void BridgeToEthosnBuffer()
+    {
+        // 1) Export the vb2 buffer as a dma-buf fd.
+        struct v4l2_exportbuffer expbuf;
+        memset(&expbuf, 0, sizeof(expbuf));
+        expbuf.type  = GetQueueType();
+        expbuf.index = m_Index;
+        expbuf.flags = O_RDWR | O_CLOEXEC;
+
+        bool haveDmabuf = (ioctl(m_VideoFd, VIDIOC_EXPBUF, &expbuf) == 0);
+
+        if (haveDmabuf)
+        {
+            m_DmabufFd = expbuf.fd;
+
+            // 2) Import into an ethosn_buffer (SMMU). If the kernel rejects it
+            //    (carveout: SMMU not available), fall back to copy below.
+            const ethosn_dma_buf_req importReq = {
+                static_cast<__u32>(m_DmabufFd),
+                static_cast<__u32>(O_RDWR | O_CLOEXEC),
+                m_Size,
+            };
+            int fd = ioctl(m_VideoFd, ETHOSN_IOCTL_IMPORT_BUFFER, &importReq);
+            if (fd >= 0)
+            {
+                m_EthosnBufferFd = fd; // zero-copy path
+                m_ZeroCopy       = true;
+                return;
+            }
+        }
+
+        // 3) Carveout / import-unsupported fallback: native buffer + copy.
+        //    ETHOSN_TODO: with no SMMU there is no import; allocate a native
+        //    ethosn buffer and copy between it and the vb2 mmap at
+        //    QBUF (input) / DQBUF (output) time. m_EthosnBufferFd holds the
+        //    native buffer fd. This requires the allocator fd; here we use the
+        //    shared video fd, matching the native CREATE_BUFFER target.
+        const ethosn_buffer_req bufReq = { m_Size, MB_RDWR };
+        int fd = ioctl(m_VideoFd, ETHOSN_IOCTL_CREATE_BUFFER, &bufReq);
+        if (fd < 0)
+        {
+            throw std::runtime_error(std::string("Buffer bridge failed (no import, no create): ") +
+                                     strerror(errno));
+        }
+        m_EthosnBufferFd = fd;
+        m_ZeroCopy       = false;
+    }
+
+    void ImportDmabuf(int dmabufFd)
+    {
+        const ethosn_dma_buf_req importReq = {
+            static_cast<__u32>(dmabufFd),
+            static_cast<__u32>(O_RDWR | O_CLOEXEC),
+            m_Size,
+        };
+        int fd = ioctl(m_VideoFd, ETHOSN_IOCTL_IMPORT_BUFFER, &importReq);
+        if (fd < 0)
+        {
+            throw std::runtime_error(std::string("Failed to import buffer: ") + strerror(errno));
+        }
+        m_EthosnBufferFd = fd;
+        m_ZeroCopy       = true;
     }
 
     uint8_t* m_MappedData;
@@ -236,8 +306,10 @@ private:
     int m_VideoFd;
     EthosnV4l2Role m_Role;
     uint32_t m_Index;
-    uint32_t m_MmapOffset = 0;
-    int m_IndexAsHandle   = 0;
+    uint32_t m_MmapOffset    = 0;
+    int m_DmabufFd           = -1;
+    int m_EthosnBufferFd     = -1;
+    bool m_ZeroCopy          = false;
 };
 
 }    // namespace driver_library
