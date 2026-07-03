@@ -7,7 +7,11 @@
 
 #include "ProfilingInternal.hpp"
 #ifdef TARGET_KMOD
+#if defined(ETHOSN_TRANSPORT_ALSA)
+#include "AlsaBuffer.hpp"
+#else
 #include "KmodBuffer.hpp"
+#endif
 #else
 #include "ModelBuffer.hpp"
 #endif

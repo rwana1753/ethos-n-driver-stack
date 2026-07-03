@@ -192,3 +192,26 @@ Still open (smaller):
   (driver_library) to create ethosn_buffer fds from the mel PCM ring and pass
   them via the RUN control, mirroring KmodBuffer. Until that ALSA backend
   exists, the ALSA path's per-period scheduling is not wired end to end.
+
+## ALSA stage 2 (driver_library backend) — partial
+
+Added `driver/driver_library/src/AlsaBuffer.hpp`: the ALSA transport variant of
+the buffer backend, selected at build time with
+`TARGET_KMOD + ETHOSN_TRANSPORT_ALSA` (Buffer.cpp include guard updated).
+
+Key difference from the V4L2 backend (KmodBuffer.hpp): ALSA has **no standard
+userspace dma-buf export** for a PCM ring (V4L2 has VIDIOC_EXPBUF). So the ALSA
+backend uses the **copy path for both SMMU and carveout** — mel data received
+on the ALSA PCM is copied into a native ethosn_buffer (CREATE_BUFFER), whose fd
+is returned by GetBufferHandle() and forwarded by the RUN control. CopyFromAlsa
+/CopyToAlsa move mel-in / result-out per period. Zero-copy for ALSA would need
+kernel-ALSA dma-buf export and is left as ETHOSN_TODO.
+
+Still to do for a complete ALSA stage 2:
+- **AlsaNetwork backend**: open the PCM device (/dev/snd/*), map LOAD_NETWORK /
+  RUN onto the ALSA control flow, and drive one RUN per mel period (reusing the
+  now-working kernel RUN path). Mirrors KmodNetwork.cpp.
+- **SConscript wiring**: an `ETHOSN_TRANSPORT_ALSA` build option and linking
+  against libasound (`-lasound`).
+- These are mechanical but non-trivial; they were not stubbed silently to avoid
+  hidden breakage.
