@@ -132,3 +132,38 @@ make            # against your kernel headers; requires V4L2 + VIDEOBUF2_DMA_CON
 Not yet built or `v4l2-compliance`-tested here (no Ethos-N kernel tree / device
 in this environment). Complete the three ETHOSN_TODO points, then build and run
 compliance on the target kernel.
+
+## ALSA front-end (mel-tensor transport) — ethosn_alsa.[ch]
+
+Added because some userspace must feed data through `/dev/snd/*`. Here ALSA is
+a **transport for mel-spectrogram tensors**, not audio processing:
+
+- **Playback** (userspace writes): mel-spectrogram input -> NPU inference.
+- **Capture** (userspace reads): result tensor (TTS audio/mel, or STT
+  logits/tokens that userspace decodes to text — opaque bytes to the kernel).
+
+Design: one PCM (playback+capture). A host hrtimer paces input periods; each
+period is meant to schedule one inference (reusing the generic
+`ethosn_v4l2_create_network` / `ethosn_v4l2_schedule_from_req` entry points),
+and the completion hook (`ethosn_alsa_inference_done`, called from
+`ethosn_set_inference_done` alongside the V4L2 hook) advances the capture PCM.
+
+### Honest caveats (important)
+
+- **Impedance mismatch.** Ethos-N executes discrete fd-based inferences; ALSA
+  is a continuous stream. This layer schedules one inference per input period,
+  which is heavier and less clean than the native single-shot. Where the data
+  is already a mel tensor, the V4L2 buffer/RUN path fits the hardware model
+  better; ALSA is provided only because `/dev/snd` is a hard requirement.
+- **Open ETHOSN_TODO (mirror the V4L2 ones, return -EOPNOTSUPP for now):**
+  1. `ethosn_alsa_schedule_period()` — bridge the playback/capture ring
+     periods to `ethosn_buffer` fds (dma-buf import on SMMU, copy on carveout)
+     and call `ethosn_v4l2_schedule_from_req()`. Same DMA-bridge and
+     `__user` fd-array considerations as `ethosn_v4l2.c`.
+  2. Network registration for ALSA (populate `ea->network` /
+     `ea->asset_allocator`) — expose an ALSA control or share the V4L2 LOAD
+     path so both front-ends use one network.
+  3. Capture completion currently just advances the ring pointer during
+     bring-up; it must copy the result tensor from the completed output
+     ethosn_buffer into the capture ring.
+- Requires kernel `CONFIG_SND` / `CONFIG_SND_PCM`.

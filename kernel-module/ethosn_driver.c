@@ -24,6 +24,7 @@
 #include "scylla_addr_fields_public.h"
 #include "scylla_regs_public.h"
 #include "ethosn_v4l2.h"
+#include "ethosn_alsa.h"
 #include "ethosn_buffer.h"
 #include "ethosn_device.h"
 #include "ethosn_firmware.h"
@@ -1240,6 +1241,7 @@ static void ethosn_device_release(void *const opaque)
 	struct cdev *const cdev = &ethosn->cdev;
 	int i = 0;
 
+	ethosn_alsa_cleanup(ethosn);
 	ethosn_v4l2_cleanup(ethosn);
 
 	while (i < ethosn->num_cores) {
@@ -1304,6 +1306,12 @@ static int ethosn_device_create(struct ethosn_device *ethosn,
 	if (ret)
 		dev_warn(ethosn->dev,
 			 "V4L2 node not created (%d); continuing without it\n",
+			 ret);
+
+	ret = ethosn_alsa_init(ethosn);
+	if (ret)
+		dev_warn(ethosn->dev,
+			 "ALSA card not created (%d); continuing without it\n",
 			 ret);
 
 	return devm_add_action_or_reset(ethosn->dev,

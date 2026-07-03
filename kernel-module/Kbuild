@@ -37,4 +37,5 @@ ethosn-objs := ethosn_core.o \
 	     ethosn_sub_allocator.o \
 	     ethosn_main_allocator.o \
 	     ethosn_proc_mem_allocator.o \
-	     ethosn_v4l2.o
+	     ethosn_v4l2.o \
+	     ethosn_alsa.o

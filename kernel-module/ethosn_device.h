@@ -123,6 +123,11 @@ struct ethosn_device {
 	 * NULL when no video node is registered for this device.
 	 */
 	void                             *v4l2_priv;
+
+	/* Opaque pointer for the optional ALSA front-end (ethosn_alsa.c).
+	 * NULL when no sound card is registered for this device.
+	 */
+	void                             *alsa_priv;
 };
 
 struct ethosn_core {

@@ -23,6 +23,7 @@
 #include "ethosn_network.h"
 
 #include "ethosn_v4l2.h"
+#include "ethosn_alsa.h"
 #include "ethosn_asset_allocator.h"
 #include "ethosn_backport.h"
 #include "ethosn_buffer.h"
@@ -1632,6 +1633,7 @@ void ethosn_set_inference_done(struct ethosn_core *core,
 
 	/* Also notify the optional V4L2 front-end (coexists with poll). */
 	ethosn_v4l2_inference_done(core, inference, new_status);
+	ethosn_alsa_inference_done(core, inference, new_status);
 
 	dev_dbg(core->dev,
 		"END_INFERENCE: inference 0x%pK time %llu on core_id = %u",
