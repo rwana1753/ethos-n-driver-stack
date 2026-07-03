@@ -9,6 +9,9 @@
 #include "Utils.hpp"
 
 #include <uapi/ethosn.h>
+#include "ethosn_v4l2_ctrls.h"
+
+#include <linux/videodev2.h>
 
 #include <cstring>
 #include <fcntl.h>
@@ -216,11 +219,31 @@ KmodNetworkImpl::KmodNetworkImpl(const char* compiledNetworkData,
     netReq.cu_data.size    = static_cast<uint32_t>(compiledNetwork.m_ConstantControlUnitDataSize);
     netReq.cu_data.data    = compiledNetwork.CalculateConstantControlUnitDataPtr(compiledNetworkData);
 
-    m_NetworkFd = ioctl(allocatorFd, ETHOSN_IOCTL_REGISTER_NETWORK, &netReq);
-    int err     = errno;
-    if (m_NetworkFd < 0)
+    // V4L2 port: register the network through the LOAD_NETWORK control instead
+    // of ETHOSN_IOCTL_REGISTER_NETWORK (ENLIGHT ext-ctrl pattern). The compiled
+    // command stream + constant data inside netReq are the same; only the entry
+    // point changes. The video device fd (allocatorFd) also serves as the
+    // network handle, since the loaded-network state lives on that device.
     {
-        throw std::runtime_error(std::string("Unable to create network: ") + strerror(err));
+        struct v4l2_ext_control ctrl;
+        struct v4l2_ext_controls ctrls;
+        memset(&ctrl, 0, sizeof(ctrl));
+        memset(&ctrls, 0, sizeof(ctrls));
+        ctrl.id   = V4L2_CID_ETHOSN_LOAD_NETWORK;
+        ctrl.size = sizeof(netReq);
+        ctrl.ptr  = &netReq;
+        ctrls.count    = 1;
+        ctrls.controls = &ctrl;
+#if defined(V4L2_CTRL_WHICH_CUR_VAL)
+        ctrls.which = V4L2_CTRL_WHICH_CUR_VAL;
+#endif
+        int rc = ioctl(allocatorFd, VIDIOC_S_EXT_CTRLS, &ctrls);
+        int err = errno;
+        if (rc < 0)
+        {
+            throw std::runtime_error(std::string("Unable to load network (V4L2): ") + strerror(err));
+        }
+        m_NetworkFd = allocatorFd;
     }
 }
 
@@ -237,7 +260,8 @@ KmodNetworkImpl::~KmodNetworkImpl()
         g_Logger.Error("%s", e.what());
     }
 
-    close(m_NetworkFd);
+    // V4L2 port: m_NetworkFd is the shared video device fd owned by the
+    // allocator, not a private network fd; do not close it here.
 }
 
 Inference* KmodNetworkImpl::ScheduleInference(Buffer* const inputBuffers[],
@@ -247,34 +271,70 @@ Inference* KmodNetworkImpl::ScheduleInference(Buffer* const inputBuffers[],
 {
     DumpCmmBasedOnEnvVar(inputBuffers, numInputBuffers);
 
-    ethosn_inference_req ifrReq = {};
-    std::vector<int> inputFds(numInputBuffers, -1);
-    std::vector<int> outputFds(numOutputBuffers, -1);
+    // V4L2 port: instead of ETHOSN_IOCTL_SCHEDULE_INFERENCE with input_fds[]/
+    // output_fds[], we pass vb2 buffer indices (how the variable inputs/outputs
+    // are multiplexed within each queue) through the RUN control, then start
+    // streaming to trigger the inference. Completion is observed via DQBUF on
+    // the capture queues (see the Inference object).
+    //
+    // NOTE (fd-contract change): GetBufferHandle() now returns the vb2 index,
+    // not an fd. See KmodBuffer.hpp.
+    if (numInputBuffers > ETHOSN_V4L2_MAX_IO || numOutputBuffers > ETHOSN_V4L2_MAX_IO)
+    {
+        throw std::runtime_error("Too many inference buffers for V4L2 RUN");
+    }
+
+    struct ethosn_v4l2_run_req run;
+    memset(&run, 0, sizeof(run));
+    run.num_inputs  = numInputBuffers;
+    run.num_outputs = numOutputBuffers;
 
     for (size_t i = 0; i < numInputBuffers; ++i)
     {
-        inputFds[i] = inputBuffers[i]->GetBufferHandle();
+        run.in_index[i] = static_cast<__u32>(inputBuffers[i]->GetBufferHandle());
     }
-
     for (size_t i = 0; i < numOutputBuffers; ++i)
     {
-        outputFds[i] = outputBuffers[i]->GetBufferHandle();
+        run.out_index[i] = static_cast<__u32>(outputBuffers[i]->GetBufferHandle());
     }
 
-    ifrReq.num_inputs = numInputBuffers;
-    ifrReq.input_fds  = inputFds.data();
+    // Queue the output-image buffer(s) then start streaming to run.
+    // ETHOSN_TODO: for multi-output models, QBUF each output buffer on its
+    // queue (VIDEO_CAPTURE for slot 0, META_CAPTURE for the rest) and QBUF
+    // each input on META_OUTPUT before STREAMON. This requires the caller to
+    // expose per-buffer queue/index, which KmodBuffer now provides via
+    // GetQueueType()/GetBufferHandle().
 
-    ifrReq.num_outputs = numOutputBuffers;
-    ifrReq.output_fds  = outputFds.data();
+    struct v4l2_ext_control ctrl;
+    struct v4l2_ext_controls ctrls;
+    memset(&ctrl, 0, sizeof(ctrl));
+    memset(&ctrls, 0, sizeof(ctrls));
+    ctrl.id   = V4L2_CID_ETHOSN_RUN;
+    ctrl.size = sizeof(run);
+    ctrl.ptr  = &run;
+    ctrls.count    = 1;
+    ctrls.controls = &ctrl;
+#if defined(V4L2_CTRL_WHICH_CUR_VAL)
+    ctrls.which = V4L2_CTRL_WHICH_CUR_VAL;
+#endif
 
-    // FIXME: Get rid of raw pointers (requires API change)
-    int inference_fd = ioctl(m_NetworkFd, ETHOSN_IOCTL_SCHEDULE_INFERENCE, &ifrReq);
-    if (inference_fd < 0)
+    if (ioctl(m_NetworkFd, VIDIOC_S_EXT_CTRLS, &ctrls) < 0)
     {
-        throw std::runtime_error(std::string("Failed to create inference: ") + strerror(errno));
+        throw std::runtime_error(std::string("Failed to schedule inference (V4L2 RUN): ") + strerror(errno));
     }
 
-    return new Inference(inference_fd);
+    enum v4l2_buf_type captureType = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(m_NetworkFd, VIDIOC_STREAMON, &captureType) < 0)
+    {
+        throw std::runtime_error(std::string("Failed to start streaming (V4L2): ") + strerror(errno));
+    }
+
+    // The inference is observed for completion via the same video device fd
+    // (poll/DQBUF). The Inference object wraps that fd.
+    // ETHOSN_TODO: Inference completion currently used a dedicated inference
+    // fd + read(status). Under V4L2 the completion is a DQBUF on the capture
+    // queue; adapt Inference/GetFileDescriptor accordingly.
+    return new Inference(m_NetworkFd);
 }
 
 std::pair<const char*, size_t> KmodNetworkImpl::MapIntermediateBuffers()

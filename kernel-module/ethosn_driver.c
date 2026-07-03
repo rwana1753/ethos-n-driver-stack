@@ -23,6 +23,7 @@
 
 #include "scylla_addr_fields_public.h"
 #include "scylla_regs_public.h"
+#include "ethosn_v4l2.h"
 #include "ethosn_buffer.h"
 #include "ethosn_device.h"
 #include "ethosn_firmware.h"
@@ -1239,6 +1240,8 @@ static void ethosn_device_release(void *const opaque)
 	struct cdev *const cdev = &ethosn->cdev;
 	int i = 0;
 
+	ethosn_v4l2_cleanup(ethosn);
+
 	while (i < ethosn->num_cores) {
 		if (ethosn->core[i]->irq_wq)
 			destroy_workqueue(ethosn->core[i]->irq_wq);
@@ -1293,6 +1296,15 @@ static int ethosn_device_create(struct ethosn_device *ethosn,
 	ret = sysfs_create_files(&ethosn->dev->kobj, attrs);
 	if (ret)
 		goto destroy_device;
+
+	/* Register the optional V4L2 front-end. Non-fatal: the device still
+	 * works through its native character-device interface.
+	 */
+	ret = ethosn_v4l2_init(ethosn);
+	if (ret)
+		dev_warn(ethosn->dev,
+			 "V4L2 node not created (%d); continuing without it\n",
+			 ret);
 
 	return devm_add_action_or_reset(ethosn->dev,
 					ethosn_device_release,

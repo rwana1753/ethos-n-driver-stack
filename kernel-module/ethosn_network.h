@@ -86,4 +86,18 @@ void ethosn_schedule_queued_inference(struct ethosn_core *core);
 
 int ethosn_schedule_inference(struct ethosn_inference *inference);
 
+/*
+ * V4L2 front-end bridge entry points (implemented in ethosn_network.c,
+ * reusing the native paths). See ethosn_v4l2.c.
+ */
+struct ethosn_dma_allocator;
+/* Create a network object (no fd) for the V4L2 LOAD_NETWORK control. */
+struct ethosn_network *ethosn_v4l2_create_network(
+	struct ethosn_device *ethosn,
+	struct ethosn_dma_allocator *asset_allocator,
+	struct ethosn_network_req *net_req);
+/* Schedule an inference from a request carrying imported buffer fds. */
+int ethosn_v4l2_schedule_from_req(struct ethosn_network *network,
+				  struct ethosn_inference_req *req);
+
 #endif /* _ETHOSN_NETWORK_H_ */

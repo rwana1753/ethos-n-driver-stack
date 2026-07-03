@@ -22,6 +22,7 @@
 
 #include "ethosn_network.h"
 
+#include "ethosn_v4l2.h"
 #include "ethosn_asset_allocator.h"
 #include "ethosn_backport.h"
 #include "ethosn_buffer.h"
@@ -723,8 +724,7 @@ static long inference_ioctl(struct file *filep,
  * Return: File descriptor on success, else error code.
  */
 static int ethosn_inference_register(struct ethosn_network *network,
-				     struct ethosn_inference_req *req)
-{
+				     struct ethosn_inference_req *req){
 	static const struct file_operations inference_fops = {
 		.owner          = THIS_MODULE,
 		.release        = &inference_release,
@@ -851,13 +851,33 @@ err_free_inference:
 }
 
 /**
- * network_ioctl() - Take network command from user space
- * @filep: File struct
- * @cmd: User command
- * * ETHOSN_IOCTL_SCHEDULE_INFERENCE
- * * ETHOSN_IOCTL_GET_INTERMEDIATE_BUFFER
+ * ethosn_v4l2_schedule_from_req() - Schedule an inference for the V4L2 layer.
  *
- * Return:
+ * Reuses the native inference registration path unchanged. @req carries
+ * ethosn_buffer fds that userspace obtained via VIDIOC_EXPBUF ->
+ * ETHOSN_IOCTL_IMPORT_BUFFER (SMMU) or CREATE_BUFFER (carveout), exactly as the
+ * native SCHEDULE_INFERENCE ioctl expects. Returns the inference fd (>=0) on
+ * success, which the V4L2 layer polls/associates for completion, or a negative
+ * errno.
+ *
+ * @network: the network registered via the LOAD_NETWORK control.
+ * @req:     inference request with input/output fds.
+ */
+int ethosn_v4l2_schedule_from_req(struct ethosn_network *network,
+				  struct ethosn_inference_req *req)
+{
+	return ethosn_inference_register(network, req);
+}
+EXPORT_SYMBOL(ethosn_v4l2_schedule_from_req);
+
+struct ethosn_network *ethosn_v4l2_create_network(
+	struct ethosn_device *ethosn,
+	struct ethosn_dma_allocator *asset_allocator,
+	struct ethosn_network_req *net_req)
+{
+	return create_network(ethosn, net_req, asset_allocator);
+}
+EXPORT_SYMBOL(ethosn_v4l2_create_network);
  * * Inference file descriptor on success
  * * Negative error code on failure
  */
@@ -1609,6 +1629,9 @@ void ethosn_set_inference_done(struct ethosn_core *core,
 	inference->cycle_count = cycle_count;
 
 	wake_up_poll(&inference->poll_wqh, EPOLLIN);
+
+	/* Also notify the optional V4L2 front-end (coexists with poll). */
+	ethosn_v4l2_inference_done(core, inference, new_status);
 
 	dev_dbg(core->dev,
 		"END_INFERENCE: inference 0x%pK time %llu on core_id = %u",

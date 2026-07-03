@@ -119,6 +119,10 @@ struct ethosn_device {
 #ifdef ETHOSN_TZMP1
 	struct ethosn_protected_firmware protected_firmware;
 #endif
+	/* Opaque pointer for the optional V4L2 front-end (ethosn_v4l2.c).
+	 * NULL when no video node is registered for this device.
+	 */
+	void                             *v4l2_priv;
 };
 
 struct ethosn_core {

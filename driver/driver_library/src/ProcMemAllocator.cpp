@@ -17,10 +17,14 @@
 #include <ethosn_utils/Macros.hpp>
 #if defined(__unix__)
 #include <uapi/ethosn.h>
+#include "ethosn_v4l2_ctrls.h"
+
+#include <linux/videodev2.h>
 
 #include <errno.h>
 #include <fcntl.h>
 #include <stdexcept>
+#include <cstring>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #endif
@@ -34,7 +38,7 @@ ProcMemAllocator::ProcMemAllocator(const char* device, bool is_protected)
     : m_isProtected(is_protected)
 {
 #ifdef TARGET_KMOD
-    int ethosnFd = open(device, O_RDONLY);
+    int ethosnFd = open(device, O_RDWR);
     if (ethosnFd < 0)
     {
         throw std::runtime_error(std::string("Unable to open " + std::string(device) + ": ") + strerror(errno));
@@ -54,16 +58,40 @@ ProcMemAllocator::ProcMemAllocator(const char* device, bool is_protected)
         throw;
     }
 
+    // V4L2 port: the process-memory allocator is configured on the V4L2 video
+    // device via the CREATE_ALLOC control, following the ENLIGHT ext-ctrl
+    // pattern. The open video-device fd itself serves as the allocator handle
+    // (the video device is the per-process context that owns the queues), so
+    // unlike the native path we keep it open rather than closing it.
+    //
+    // 'device' here is expected to be the V4L2 node (e.g. /dev/video0). If a
+    // deployment still passes /dev/ethosnN, map it to the corresponding
+    // video node before opening (ETHOSN_TODO: node-name mapping policy).
     struct ethosn_proc_mem_allocator_req proc_mem_req;
+    memset(&proc_mem_req, 0, sizeof(proc_mem_req));
     proc_mem_req.is_protected = is_protected;
 
-    m_AllocatorFd = ioctl(ethosnFd, ETHOSN_IOCTL_CREATE_PROC_MEM_ALLOCATOR, &proc_mem_req);
-    int err       = errno;
-    close(ethosnFd);
-    if (m_AllocatorFd < 0)
+    struct v4l2_ext_control ctrl;
+    struct v4l2_ext_controls ctrls;
+    memset(&ctrl, 0, sizeof(ctrl));
+    memset(&ctrls, 0, sizeof(ctrls));
+    ctrl.id    = V4L2_CID_ETHOSN_CREATE_ALLOC;
+    ctrl.size  = sizeof(proc_mem_req);
+    ctrl.ptr   = &proc_mem_req;
+    ctrls.count       = 1;
+    ctrls.controls    = &ctrl;
+#if defined(V4L2_CTRL_WHICH_CUR_VAL)
+    ctrls.which       = V4L2_CTRL_WHICH_CUR_VAL;
+#endif
+
+    if (ioctl(ethosnFd, VIDIOC_S_EXT_CTRLS, &ctrls) < 0)
     {
+        int err = errno;
+        close(ethosnFd);
         throw std::runtime_error(std::string("Failed to create process memory allocator: ") + strerror(err));
     }
+    // Keep the video fd open as the allocator handle.
+    m_AllocatorFd = ethosnFd;
 #else
     ETHOSN_UNUSED(is_protected);
     m_AllocatorFd = -1;
