@@ -53,6 +53,19 @@ if env["target"] == "kmod":
     env.AppendUnique(
         CPPDEFINES=[r"FIRMWARE_PROFILING_NODE=\"{}\"".format(env["firmware_profiling_node"])]
     )
+    # Optional ALSA transport backend (mel-spectrogram tensors via /dev/snd).
+    # Enable with scons ethosn_transport_alsa=1 (see SConstruct). Adds the ALSA
+    # network backend source and links libasound. AlsaBuffer.hpp is header-only
+    # and selected via the ETHOSN_TRANSPORT_ALSA define.
+    if env.get("ethosn_transport_alsa", False):
+        env.AppendUnique(CPPDEFINES=["ETHOSN_TRANSPORT_ALSA=1"])
+        srcs += [os.path.join("src", "AlsaNetwork.cpp")]
+    # Optional fbdev transport backend (two /dev/fbN nodes, copy bridge).
+    # Enable with scons ethosn_transport_fbdev=1. Header-only buffer backend
+    # (FbdevBuffer.hpp) selected via the ETHOSN_TRANSPORT_FBDEV define.
+    if env.get("ethosn_transport_fbdev", False):
+        env.AppendUnique(CPPDEFINES=["ETHOSN_TRANSPORT_FBDEV=1"])
+        srcs += [os.path.join("src", "FbdevNetwork.cpp")]
 else:
     srcs += [os.path.join("src", "NullKmodProfiling.cpp")]
 
@@ -62,6 +75,10 @@ if env["target"] == "model":
     srcs += [os.path.join("src", "ModelNetwork.cpp")]
 
 libs = []
+
+# Link libasound for the optional ALSA transport backend.
+if env["target"] == "kmod" and env.get("ethosn_transport_alsa", False):
+    libs.append("asound")
 
 # Add dependency on libXmlToBinary if we need to be able to dump command streams.
 # This is controlled by a build option as these extra dependencies will not be wanted in a production environment.

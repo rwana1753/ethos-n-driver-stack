@@ -34,10 +34,7 @@
 #define FBIO_WAITFORVSYNC _IOW('F', 0x20, __u32)
 #endif
 
-/* Input node: push fb contents into this node's ethosn_buffer. */
-#define ETHOSN_FBIO_SYNC _IO('E', 0x50)
-/* Output node: block until the next inference result is copied in. */
-#define ETHOSN_FBIO_WAIT _IO('E', 0x51)
+#include "ethosn_fbdev_uapi.h"
 
 enum ethosn_fb_dir {
 	ETHOSN_FB_INPUT = 0,

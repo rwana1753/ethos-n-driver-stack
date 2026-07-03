@@ -243,3 +243,54 @@ Honest caveats (same family as V4L2/ALSA):
 - Scheduling reuses the now-working kernel RUN path (read_buffer_fds
   from_kernel); once the bridge creates ethosn_buffer fds, fbdev inferences
   schedule the same way as V4L2/ALSA.
+
+## ALSA stage 2 — COMPLETE (driver_library ALSA network backend)
+
+Added the ALSA network backend and build wiring, completing ALSA stage 2:
+
+- `src/AlsaNetwork.hpp/.cpp` — `AlsaNetworkImpl : public KmodNetworkImpl`.
+  Reuses the base LOAD_NETWORK/RUN control path (the kernel shares one
+  scheduling path across V4L2/ALSA); overrides ScheduleInference to move mel
+  input / result output through an ALSA PCM device (snd_pcm_readi/writei),
+  staging bytes into each buffer's ethosn_buffer via the public Buffer::Map().
+- Backend selection under `ETHOSN_TRANSPORT_ALSA`: Buffer.cpp -> AlsaBuffer.hpp,
+  Network.cpp + ProcMemAllocator.cpp -> AlsaNetwork. ProcMemAllocator now
+  instantiates AlsaNetworkImpl under the flag.
+- Build: SConstruct gains the `ethosn_transport_alsa` BoolVariable; SConscript
+  adds AlsaNetwork.cpp and links `libasound` when enabled.
+  Build with: `scons target=kmod ethosn_transport_alsa=1`.
+
+Remaining ETHOSN_TODO (integration-time, model-specific — not silently faked):
+- PCM hw params (format/rate/channels/period) must be set to match the model's
+  mel-tensor byte layout so one period == one mel chunk.
+- Result copy-out should occur after the inference completes (wait on the
+  returned Inference) rather than inline; xrun recovery (snd_pcm_recover) to be
+  added around the read/write.
+
+## fbdev stage 2 — COMPLETE (driver_library fbdev backend, "A" model)
+
+driver_library opens the fb nodes and does the fb write/SYNC/WAIT/read on the
+app's behalf (the "A" integration model, symmetric with the ALSA backend).
+
+- `src/FbdevBuffer.hpp` — copy-bridge buffer backend (native CREATE_BUFFER;
+  fbdev has no standard dma-buf export, so copy for both SMMU and carveout),
+  mirroring AlsaBuffer.hpp. GetBufferHandle() returns the ethosn_buffer fd.
+- `src/FbdevNetwork.hpp/.cpp` — `FbdevNetworkImpl : public KmodNetworkImpl`.
+  Opens input/output fb nodes and mmaps them. ScheduleInference: write input ->
+  ETHOSN_FBIO_SYNC -> reuse base RUN control -> ETHOSN_FBIO_WAIT -> read output.
+- `ethosn_fbdev_uapi.h` (in kernel-module, on the driver_library CPPPATH via
+  kernel_module_dir) shares ETHOSN_FBIO_SYNC/WAIT between kernel and userspace
+  so the ioctl numbers cannot drift.
+- Backend selection under `ETHOSN_TRANSPORT_FBDEV` (Buffer.cpp, Network.cpp,
+  ProcMemAllocator.cpp). Buffer.cpp guards against enabling ALSA+FBDEV together.
+- Build: SConstruct gains `ethosn_transport_fbdev`; SConscript adds
+  FbdevNetwork.cpp (no extra libs — plain fb ioctls + mmap).
+  Build with: `scons target=kmod ethosn_transport_fbdev=1`.
+
+Remaining ETHOSN_TODO (integration-time):
+- fb node paths are hardcoded /dev/fb0 (in) and /dev/fb1 (out); should be
+  discovered by matching fix.id ethosn-fb-in / ethosn-fb-out.
+- Multi-input fb layout and per-inference FBIO_WAIT matching (same open point
+  as the kernel side) are model/concurrency specific.
+- Result read-back assumes FBIO_WAIT released for this inference; strict
+  per-run association is the shared multi-inflight TODO.

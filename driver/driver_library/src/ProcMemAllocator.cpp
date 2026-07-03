@@ -7,8 +7,16 @@
 
 #include "NetworkImpl.hpp"
 #if defined(TARGET_KMOD)
+#if defined(ETHOSN_TRANSPORT_ALSA)
+#include "AlsaBuffer.hpp"
+#include "AlsaNetwork.hpp"
+#elif defined(ETHOSN_TRANSPORT_FBDEV)
+#include "FbdevBuffer.hpp"
+#include "FbdevNetwork.hpp"
+#else
 #include "KmodBuffer.hpp"
 #include "KmodNetwork.hpp"
+#endif
 #elif defined(TARGET_MODEL)
 #include "ModelBuffer.hpp"
 #include "ModelNetwork.hpp"
@@ -177,7 +185,13 @@ Network ProcMemAllocator::CreateNetwork(const char* compiledNetworkData,
 #if defined(TARGET_MODEL)
         std::make_unique<ModelNetworkImpl>(compiledNetworkData, compiledNetworkSize)
 #elif defined(TARGET_KMOD)
+#if defined(ETHOSN_TRANSPORT_ALSA)
+        std::make_unique<AlsaNetworkImpl>(compiledNetworkData, compiledNetworkSize, m_AllocatorFd, desc)
+#elif defined(ETHOSN_TRANSPORT_FBDEV)
+        std::make_unique<FbdevNetworkImpl>(compiledNetworkData, compiledNetworkSize, m_AllocatorFd, desc)
+#else
         std::make_unique<KmodNetworkImpl>(compiledNetworkData, compiledNetworkSize, m_AllocatorFd, desc)
+#endif
 #elif defined(TARGET_DUMPONLY)
         std::make_unique<NetworkImpl>(compiledNetworkData, compiledNetworkSize, false)
 #else

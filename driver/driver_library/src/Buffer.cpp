@@ -7,8 +7,13 @@
 
 #include "ProfilingInternal.hpp"
 #ifdef TARGET_KMOD
+#if defined(ETHOSN_TRANSPORT_ALSA) && defined(ETHOSN_TRANSPORT_FBDEV)
+#error "Select at most one of ETHOSN_TRANSPORT_ALSA / ETHOSN_TRANSPORT_FBDEV"
+#endif
 #if defined(ETHOSN_TRANSPORT_ALSA)
 #include "AlsaBuffer.hpp"
+#elif defined(ETHOSN_TRANSPORT_FBDEV)
+#include "FbdevBuffer.hpp"
 #else
 #include "KmodBuffer.hpp"
 #endif
