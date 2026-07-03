@@ -128,6 +128,11 @@ struct ethosn_device {
 	 * NULL when no sound card is registered for this device.
 	 */
 	void                             *alsa_priv;
+
+	/* Opaque pointer for the optional fbdev front-end (ethosn_fbdev.c).
+	 * NULL when no framebuffers are registered for this device.
+	 */
+	void                             *fbdev_priv;
 };
 
 struct ethosn_core {

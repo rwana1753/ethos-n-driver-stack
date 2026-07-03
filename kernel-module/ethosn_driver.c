@@ -25,6 +25,7 @@
 #include "scylla_regs_public.h"
 #include "ethosn_v4l2.h"
 #include "ethosn_alsa.h"
+#include "ethosn_fbdev.h"
 #include "ethosn_buffer.h"
 #include "ethosn_device.h"
 #include "ethosn_firmware.h"
@@ -1241,6 +1242,7 @@ static void ethosn_device_release(void *const opaque)
 	struct cdev *const cdev = &ethosn->cdev;
 	int i = 0;
 
+	ethosn_fbdev_cleanup(ethosn);
 	ethosn_alsa_cleanup(ethosn);
 	ethosn_v4l2_cleanup(ethosn);
 
@@ -1312,6 +1314,12 @@ static int ethosn_device_create(struct ethosn_device *ethosn,
 	if (ret)
 		dev_warn(ethosn->dev,
 			 "ALSA card not created (%d); continuing without it\n",
+			 ret);
+
+	ret = ethosn_fbdev_init(ethosn);
+	if (ret)
+		dev_warn(ethosn->dev,
+			 "fbdev nodes not created (%d); continuing without them\n",
 			 ret);
 
 	return devm_add_action_or_reset(ethosn->dev,

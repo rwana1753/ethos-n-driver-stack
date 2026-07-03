@@ -215,3 +215,31 @@ Still to do for a complete ALSA stage 2:
   against libasound (`-lasound`).
 - These are mechanical but non-trivial; they were not stubbed silently to avoid
   hidden breakage.
+
+## fbdev front-end (two independent nodes) — ethosn_fbdev.[ch]
+
+Registers TWO independent framebuffer nodes from the start, one per direction —
+NOT a single shared region split into windows:
+
+- INPUT  /dev/fbN: userspace writes the input tensor, then ETHOSN_FBIO_SYNC
+  copies it into this node's own ethosn_buffer.
+- OUTPUT /dev/fbM: on completion the result is copied into this node's fb;
+  userspace reads it and may block on ETHOSN_FBIO_WAIT.
+
+Each node has its own vzalloc buffer and its own native ethosn_buffer (no
+shared region). Wired: completion hook (3rd, after V4L2 + ALSA), probe/release,
+Kbuild, device fbdev_priv. Geometry defaults 512x512x32, mmap via
+remap_pfn_range over the vmalloc buffer. Version guards: FBINFO_VIRTFB,
+screen_buffer/screen_base (5.2).
+
+Honest caveats (same family as V4L2/ALSA):
+- fbdev has no standard userspace dma-buf export, so the fb<->ethosn_buffer
+  bridge is the COPY path (SMMU and carveout alike). `ethosn_fb_bridge_todo()`
+  returns -EOPNOTSUPP until the per-node native ethosn_buffer is created (needs
+  the asset allocator, like the V4L2 LOAD path) and the copy is implemented.
+- fbdev has no native completion event; ETHOSN_FBIO_WAIT reinterprets a wait
+  ioctl (as the Apex fbdev did with FBIO_WAITFORVSYNC). The completion hook
+  currently just bumps result_seq during bring-up.
+- Scheduling reuses the now-working kernel RUN path (read_buffer_fds
+  from_kernel); once the bridge creates ethosn_buffer fds, fbdev inferences
+  schedule the same way as V4L2/ALSA.
