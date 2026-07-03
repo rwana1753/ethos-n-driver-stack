@@ -12,8 +12,6 @@
 #elif defined(TARGET_KMOD)
 #if defined(ETHOSN_TRANSPORT_ALSA)
 #include "AlsaNetwork.hpp"
-#elif defined(ETHOSN_TRANSPORT_FBDEV)
-#include "FbdevNetwork.hpp"
 #else
 #include "KmodNetwork.hpp"
 #endif

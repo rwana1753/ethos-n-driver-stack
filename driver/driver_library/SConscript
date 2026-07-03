@@ -60,12 +60,6 @@ if env["target"] == "kmod":
     if env.get("ethosn_transport_alsa", False):
         env.AppendUnique(CPPDEFINES=["ETHOSN_TRANSPORT_ALSA=1"])
         srcs += [os.path.join("src", "AlsaNetwork.cpp")]
-    # Optional fbdev transport backend (two /dev/fbN nodes, copy bridge).
-    # Enable with scons ethosn_transport_fbdev=1. Header-only buffer backend
-    # (FbdevBuffer.hpp) selected via the ETHOSN_TRANSPORT_FBDEV define.
-    if env.get("ethosn_transport_fbdev", False):
-        env.AppendUnique(CPPDEFINES=["ETHOSN_TRANSPORT_FBDEV=1"])
-        srcs += [os.path.join("src", "FbdevNetwork.cpp")]
 else:
     srcs += [os.path.join("src", "NullKmodProfiling.cpp")]
 
